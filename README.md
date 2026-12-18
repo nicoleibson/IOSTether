@@ -96,6 +96,38 @@ por `launchd`/`PurpleRev` en `127.0.0.1`. Si al iniciar el proxy aparece
 *“El puerto está ocupado”*, elegí otro puerto libre (por ejemplo `1081` o
 `1088`) en la app y usá el mismo en `iproxy` y en la PC.
 
+## Tethering transparente para toda la PC (sshuttle por USB)
+
+Si querés que **todas** las apps de la PC salgan por el iPhone (TCP + DNS) sin
+configurar proxies por aplicación, y que siga funcionando con la Wi‑Fi de la PC
+apagada, incluí el script `scripts/tether-usb.sh`:
+
+Requisitos en la PC: `sshuttle`, acceso a `sudo`, `iproxy 2222 22` corriendo y
+la clave SSH autorizada en el iPhone (`~/.ssh/id_ed25519`).
+
+```bash
+sudo ./scripts/tether-usb.sh
+```
+
+El script:
+
+- Crea una interfaz dummy `iostether0` con IP `10.255.255.1/32` y agrega una
+  ruta por defecto de baja prioridad (`metric 10000`). Es necesaria porque
+  `sshuttle` redirige en la cadena `OUTPUT` de iptables y, sin ninguna ruta por
+  defecto (Wi‑Fi apagada), el kernel descarta los paquetes antes de llegar ahí.
+  Además evita usar `127.0.0.1` como origen, que haría que el kernel descarte
+  las respuestas del `REDIRECT`.
+- Lanza `sshuttle` contra el iPhone por `localhost:2222` (USB), con
+  `--dns --to-ns 1.1.1.1 --disable-ipv6` y Python en
+  `/var/jb/usr/bin/python3` (en jailbreak rootless no existe `/bin/sh`).
+- Al salir con `Ctrl+C` elimina la interfaz y la ruta dummy.
+
+Mientras corre, podés apagar la Wi‑Fi de la PC y navegar normalmente:
+
+```bash
+curl https://api.ipify.org
+```
+
 ## Seguridad
 
 El proxy SOCKS5 **no requiere autenticación** y escucha en todas las interfaces
@@ -116,6 +148,7 @@ Sources/IOSTether/
   Info.plist                 UIBackgroundModes=audio, permiso de red local
 Package.swift                iOS 15+, Swift 5 language mode
 xtool.yml                    Bundle ID y ruta del Info.plist
+scripts/tether-usb.sh        Tethering transparente para la PC con sshuttle
 ```
 
 ## Licencia
