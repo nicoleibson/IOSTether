@@ -96,20 +96,106 @@ por `launchd`/`PurpleRev` en `127.0.0.1`. Si al iniciar el proxy aparece
 *“El puerto está ocupado”*, elegí otro puerto libre (por ejemplo `1081` o
 `1088`) en la app y usá el mismo en `iproxy` y en la PC.
 
+## Instalador autónomo para otra PC (`scripts/iostether`)
+
+`scripts/iostether` es un **único archivo bash portable** que se copia a otra PC
+Linux (Ubuntu/Debian, Fedora o Arch) y se encarga de instalar lo que falte y
+levantar el tethering por USB.
+
+Requisitos en el iPhone:
+
+- Modo SOCKS5: app **IOSTether** abierta con el proxy iniciado.
+- Modo transparente: jailbreak con OpenSSH accesible como `mobile` y Python en
+  `/var/jb/usr/bin/python3` (jailbreak rootless, por ejemplo Dopamine).
+
+Copiá el archivo a la PC (USB, `scp`, etc.), dale permiso de ejecución y usalo:
+
+```bash
+chmod +x iostether
+
+# Modo transparente (equivale a ./iostether tether):
+# instala dependencias, prepara la clave SSH y levanta sshuttle por USB.
+./iostether
+
+# Solo proxy SOCKS5 por USB (no necesita sudo):
+./iostether socks
+```
+
+### Qué hace `./iostether` (modo transparente)
+
+1. Detecta las dependencias faltantes y las instala con `apt`, `dnf` o `pacman`:
+   `usbmuxd`, herramientas de `libimobiledevice`/`libusbmuxd` (`iproxy`),
+   `openssh-client`, `sshuttle`, `iproute2` y `curl`. En Ubuntu/Debian instala
+   `libusbmuxd-tools` y `libimobiledevice-utils` si están disponibles.
+2. Inicia `usbmuxd` si no está corriendo y comprueba que el iPhone esté
+   conectado por USB (`idevice_id`).
+3. Levanta `iproxy 2222 22` si el puerto no está siendo reenviado ya.
+4. Genera `~/.ssh/id_ed25519` si no existe y, si la clave todavía no está
+   autorizada en el iPhone, ejecuta `ssh-copy-id` (pide la contraseña del
+   usuario `mobile` del iPhone; no la guarda).
+5. Crea la interfaz dummy `iostether0` (`10.255.255.1/32`) con la ruta por
+   defecto de métrica `10000` y ejecuta `sshuttle` contra el iPhone por USB con
+   `--dns --to-ns 1.1.1.1 --disable-ipv6`.
+6. Pide `sudo` automáticamente solo cuando hace falta. Si ya hay otro `sshuttle`
+   en ejecución, se niega a iniciar un segundo túnel y no toca nada.
+7. Con `Ctrl+C` detiene `sshuttle` y elimina únicamente la interfaz, ruta e
+   `iproxy` que haya creado él mismo.
+
+### Otros comandos
+
+```bash
+./iostether tether            # igual que ./iostether
+./iostether socks [local [iphone]]  # SOCKS5 por USB (por defecto 1081 1081)
+./iostether install           # solo dependencias + clave SSH
+./iostether install --dry-run # muestra qué paquetes instalaría, sin instalar
+./iostether install-key       # autoriza la clave SSH en el iPhone
+./iostether status            # diagnóstico de dependencias, iPhone y túneles
+./iostether test tether       # prueba https://api.ipify.org por el túnel
+./iostether test socks        # prueba https://api.ipify.org por SOCKS5
+./iostether --help            # ayuda y variables configurables
+```
+
+Opciones útiles:
+
+- `--no-install`: falla con un mensaje claro si falta alguna dependencia en
+  lugar de instalarla.
+- `--dry-run`: solo con `install`; muestra el gestor detectado y los paquetes.
+- `socks` no usa `sudo`; si el puerto local ya está escuchando, no lanza otro
+  `iproxy` ni lo detiene al salir.
+
+Variables de entorno principales (todas documentadas en `--help`):
+
+| Variable | Valor por defecto | Uso |
+| --- | --- | --- |
+| `IOSTETHER_SSH_USER` | `mobile` | Usuario SSH del iPhone |
+| `IOSTETHER_SSH_KEY` | `~/.ssh/id_ed25519` | Clave privada SSH |
+| `IOSTETHER_TUNNEL_PORT` | `2222` | Puerto local de `iproxy` para SSH |
+| `IOSTETHER_IPHONE_PYTHON` | `/var/jb/usr/bin/python3` | Python remoto para `sshuttle` |
+| `IOSTETHER_DNS` | `1.1.1.1` | DNS usado por `sshuttle` |
+| `IOSTETHER_SOCKS_PORT` | `1081` | Puerto SOCKS por defecto |
+| `IOSTETHER_DUMMY_IF` / `IOSTETHER_DUMMY_IP` | `iostether0` / `10.255.255.1` | Interfaz dummy |
+| `IOSTETHER_ROUTE_METRIC` | `10000` | Métrica de la ruta dummy |
+
+Para tenerlo siempre a mano en `/usr/local/bin`:
+
+```bash
+sudo install -m 755 scripts/iostether /usr/local/bin/iostether
+iostether status
+```
+
 ## Tethering transparente para toda la PC (sshuttle por USB)
 
 Si querés que **todas** las apps de la PC salgan por el iPhone (TCP + DNS) sin
 configurar proxies por aplicación, y que siga funcionando con la Wi‑Fi de la PC
-apagada, incluí el script `scripts/tether-usb.sh`:
-
-Requisitos en la PC: `sshuttle`, acceso a `sudo`, `iproxy 2222 22` corriendo y
-la clave SSH autorizada en el iPhone (`~/.ssh/id_ed25519`).
+apagada, usá el modo transparente de `scripts/iostether` (o el alias
+`scripts/tether-usb.sh`, que delega en `./scripts/iostether tether`):
 
 ```bash
-sudo ./scripts/tether-usb.sh
+./scripts/iostether tether
+# o bien: sudo ./scripts/tether-usb.sh
 ```
 
-El script:
+El método que usa es el mismo que se describe a continuación:
 
 - Crea una interfaz dummy `iostether0` con IP `10.255.255.1/32` y agrega una
   ruta por defecto de baja prioridad (`metric 10000`). Es necesaria porque
@@ -148,7 +234,8 @@ Sources/IOSTether/
   Info.plist                 UIBackgroundModes=audio, permiso de red local
 Package.swift                iOS 15+, Swift 5 language mode
 xtool.yml                    Bundle ID y ruta del Info.plist
-scripts/tether-usb.sh        Tethering transparente para la PC con sshuttle
+scripts/iostether           Cliente autónomo portable (instala deps + túnel)
+scripts/tether-usb.sh       Alias de compatibilidad → iostether tether
 ```
 
 ## Licencia

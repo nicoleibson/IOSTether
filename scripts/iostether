@@ -1,0 +1,862 @@
+#!/usr/bin/env bash
+# IOSTether — instalador autónomo y cliente de tethering por USB para Linux.
+#
+# Un solo archivo portable: detecta las dependencias que faltan, las instala
+# con apt/dnf/pacman y levanta el túnel contra el iPhone:
+#   - modo transparente (por defecto): sshuttle por SSH sobre USB.
+#   - modo SOCKS5: iproxy hacia el proxy de la app IOSTether.
+#
+# Uso: ./iostether [--no-install] [comando] [args...]   (ver --help)
+set -euo pipefail
+
+VERSION="1.0.0"
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_PATH="$SCRIPT_DIR/$(basename -- "${BASH_SOURCE[0]}")"
+
+# ---- Usuario real (aunque se ejecute con sudo) ----
+REAL_USER="${SUDO_USER:-$(id -un)}"
+REAL_HOME="$(getent passwd "$REAL_USER" 2>/dev/null | cut -d: -f6 || true)"
+if [[ -z "$REAL_HOME" ]]; then
+  REAL_HOME="${HOME:-/root}"
+fi
+
+# ---- Configuración (sobrescribible por variables de entorno) ----
+SSH_USER="${IOSTETHER_SSH_USER:-mobile}"
+SSH_KEY="${IOSTETHER_SSH_KEY:-$REAL_HOME/.ssh/id_ed25519}"
+TUNNEL_PORT="${IOSTETHER_TUNNEL_PORT:-2222}"
+IPHONE_SSH_PORT="${IOSTETHER_IPHONE_SSH_PORT:-22}"
+IPHONE_PYTHON="${IOSTETHER_IPHONE_PYTHON:-/var/jb/usr/bin/python3}"
+DNS_SERVER="${IOSTETHER_DNS:-1.1.1.1}"
+DUMMY_IF="${IOSTETHER_DUMMY_IF:-iostether0}"
+DUMMY_IP="${IOSTETHER_DUMMY_IP:-10.255.255.1}"
+ROUTE_METRIC="${IOSTETHER_ROUTE_METRIC:-10000}"
+SOCKS_PORT="${IOSTETHER_SOCKS_PORT:-1081}"
+if [[ "$SSH_KEY" != /* ]]; then
+  SSH_KEY="$PWD/$SSH_KEY"
+fi
+
+# ---- Estado para la limpieza ----
+LINK_CREATED=0
+ADDR_CREATED=0
+ROUTE_CREATED=0
+IPROXY_PID=""
+IPROXY_LOG=""
+SSHUTTLE_PID=""
+WAIT_PID=""
+
+NO_INSTALL=0
+DRY_RUN=0
+
+# ---- Colores y mensajes ----
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  C_OK=$'\033[32m'
+  C_BAD=$'\033[31m'
+  C_WARN=$'\033[33m'
+  C_INFO=$'\033[36m'
+  C_OFF=$'\033[0m'
+else
+  C_OK="" C_BAD="" C_WARN="" C_INFO="" C_OFF=""
+fi
+
+say()  { printf '%s\n' "$*"; }
+info() { printf '  %s·%s %s\n' "$C_INFO" "$C_OFF" "$*"; }
+ok()   { printf '  %s✓%s %s\n' "$C_OK" "$C_OFF" "$*"; }
+warn() { printf '  %s!%s %s\n' "$C_WARN" "$C_OFF" "$*" >&2; }
+die()  { printf '%sError:%s %s\n' "$C_BAD" "$C_OFF" "$*" >&2; exit 1; }
+
+have() { command -v "$1" >/dev/null 2>&1; }
+have_usbmuxd() {
+  have usbmuxd || [[ -x /usr/sbin/usbmuxd || -x /sbin/usbmuxd ]] || pgrep -x usbmuxd >/dev/null 2>&1
+}
+
+as_root() {
+  if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+    "$@"
+  else
+    have sudo || die "Se necesita root/sudo para: $*"
+    sudo "$@"
+  fi
+}
+
+run_as_user() {
+  if [[ ${EUID:-$(id -u)} -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+    sudo -u "$SUDO_USER" -- "$@"
+  else
+    "$@"
+  fi
+}
+
+detect_pm() {
+  if have apt-get; then echo apt
+  elif have dnf; then echo dnf
+  elif have pacman; then echo pacman
+  fi
+}
+
+validate_config() {
+  local p
+  for p in "$TUNNEL_PORT" "$IPHONE_SSH_PORT" "$SOCKS_PORT" "$ROUTE_METRIC"; do
+    [[ "$p" =~ ^[0-9]+$ ]] || die "Valor numérico inválido en la configuración: '$p'."
+  done
+  (( TUNNEL_PORT >= 1 && TUNNEL_PORT <= 65535 )) || die "IOSTETHER_TUNNEL_PORT fuera de rango."
+  (( IPHONE_SSH_PORT >= 1 && IPHONE_SSH_PORT <= 65535 )) || die "IOSTETHER_IPHONE_SSH_PORT fuera de rango."
+  (( SOCKS_PORT >= 1 && SOCKS_PORT <= 65535 )) || die "IOSTETHER_SOCKS_PORT fuera de rango."
+}
+
+# ---- Dependencias ----
+MISSING=()
+PKGS=()
+
+collect_missing() {
+  local mode=$1
+  MISSING=()
+  have iproxy || MISSING+=(iproxy)
+  have ip || MISSING+=(ip)
+  have curl || MISSING+=(curl)
+  have pgrep || MISSING+=(pgrep)
+  have_usbmuxd || MISSING+=(usbmuxd)
+  if [[ "$mode" == "ssh" || "$mode" == "tether" || "$mode" == "install" ]]; then
+    have ssh || MISSING+=(ssh)
+    have ssh-keygen || MISSING+=(ssh-keygen)
+  fi
+  if [[ "$mode" == "tether" || "$mode" == "install" ]]; then
+    have sshuttle || MISSING+=(sshuttle)
+  fi
+}
+
+add_pkg() {
+  local p name="$1"
+  for p in "${PKGS[@]}"; do
+    if [[ "$p" == "$name" ]]; then
+      return 0
+    fi
+  done
+  PKGS+=("$name")
+}
+
+collect_packages() {
+  local pm=$1
+  local miss=" ${MISSING[*]} "
+  local need_iphone=0
+  PKGS=()
+
+  if [[ "$miss" == *" iproxy "* || "$miss" == *" usbmuxd "* ]]; then
+    need_iphone=1
+  fi
+
+  case "$pm" in
+    apt)
+      if [[ $need_iphone -eq 1 ]]; then
+        add_pkg usbmuxd
+        if apt-cache show libusbmuxd-tools >/dev/null 2>&1; then add_pkg libusbmuxd-tools; fi
+        if apt-cache show libimobiledevice-utils >/dev/null 2>&1; then add_pkg libimobiledevice-utils; fi
+      fi
+      if [[ "$miss" == *" ssh "* || "$miss" == *" ssh-keygen "* ]]; then add_pkg openssh-client; fi
+      if [[ "$miss" == *" sshuttle "* ]]; then add_pkg sshuttle; fi
+      if [[ "$miss" == *" ip "* ]]; then add_pkg iproute2; fi
+      if [[ "$miss" == *" pgrep "* ]]; then add_pkg procps; fi
+      if [[ "$miss" == *" curl "* ]]; then add_pkg curl; fi
+      ;;
+    dnf)
+      if [[ $need_iphone -eq 1 ]]; then
+        add_pkg usbmuxd
+        if dnf -q info libusbmuxd-tools >/dev/null 2>&1; then add_pkg libusbmuxd-tools; fi
+        if dnf -q info libimobiledevice-utils >/dev/null 2>&1; then add_pkg libimobiledevice-utils; fi
+      fi
+      if [[ "$miss" == *" ssh "* || "$miss" == *" ssh-keygen "* ]]; then add_pkg openssh-clients; fi
+      if [[ "$miss" == *" sshuttle "* ]]; then add_pkg sshuttle; fi
+      if [[ "$miss" == *" ip "* ]]; then add_pkg iproute; fi
+      if [[ "$miss" == *" pgrep "* ]]; then add_pkg procps-ng; fi
+      if [[ "$miss" == *" curl "* ]]; then add_pkg curl; fi
+      ;;
+    pacman)
+      if [[ $need_iphone -eq 1 ]]; then
+        add_pkg usbmuxd
+        add_pkg libusbmuxd
+        add_pkg libimobiledevice
+      fi
+      if [[ "$miss" == *" ssh "* || "$miss" == *" ssh-keygen "* ]]; then add_pkg openssh; fi
+      if [[ "$miss" == *" sshuttle "* ]]; then add_pkg sshuttle; fi
+      if [[ "$miss" == *" ip "* ]]; then add_pkg iproute2; fi
+      if [[ "$miss" == *" pgrep "* ]]; then add_pkg procps-ng; fi
+      if [[ "$miss" == *" curl "* ]]; then add_pkg curl; fi
+      ;;
+  esac
+}
+
+ensure_dependencies() {
+  local mode=$1 pm rc=0
+
+  collect_missing "$mode"
+  if [[ ${#MISSING[@]} -eq 0 ]]; then
+    ok "Dependencias listas."
+    return 0
+  fi
+
+  info "Faltan: ${MISSING[*]}"
+  if [[ $NO_INSTALL -eq 1 ]]; then
+    die "Faltan dependencias (${MISSING[*]}) y --no-install está activo."
+  fi
+
+  pm="$(detect_pm)"
+  if [[ -z "$pm" ]]; then
+    die "No detecto un gestor de paquetes soportado (apt, dnf o pacman). Instalá manualmente: ${MISSING[*]}"
+  fi
+
+  if [[ "$pm" == "apt" && $DRY_RUN -eq 0 ]]; then
+    info "Actualizando índices de apt..."
+    if ! as_root apt-get update -qq; then
+      die "No se pudo actualizar apt. Revisá la conexión o los repositorios."
+    fi
+  fi
+
+  collect_packages "$pm"
+  if [[ ${#PKGS[@]} -eq 0 ]]; then
+    die "El gestor $pm no parece ofrecer paquetes para: ${MISSING[*]}"
+  fi
+
+  if [[ $DRY_RUN -eq 1 ]]; then
+    say "[dry-run] Gestor de paquetes: $pm"
+    say "[dry-run] Instalaría: ${PKGS[*]}"
+    return 0
+  fi
+
+  info "Instalando con $pm: ${PKGS[*]}"
+  case "$pm" in
+    apt)
+      as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${PKGS[@]}" || rc=$?
+      ;;
+    dnf)
+      as_root dnf install -y "${PKGS[@]}" || rc=$?
+      ;;
+    pacman)
+      as_root pacman -S --needed --noconfirm "${PKGS[@]}" || rc=$?
+      ;;
+  esac
+  if [[ $rc -ne 0 ]]; then
+    die "La instalación con $pm falló (código $rc). Probá instalar manualmente: ${MISSING[*]}"
+  fi
+
+  hash -r
+  collect_missing "$mode"
+  if [[ ${#MISSING[@]} -ne 0 ]]; then
+    die "Después de instalar siguen faltando: ${MISSING[*]}. Según la distro, 'iproxy' puede estar en libusbmuxd-tools, libusbmuxd o libimobiledevice-utils; en Arch puede requerir 'pacman -Syu'."
+  fi
+  ok "Dependencias instaladas."
+}
+
+ensure_usbmuxd() {
+  if pgrep -x usbmuxd >/dev/null 2>&1; then
+    return 0
+  fi
+  info "usbmuxd no está corriendo; intentando iniciarlo..."
+  if [[ ${EUID:-$(id -u)} -eq 0 || -t 0 ]]; then
+    if have systemctl; then
+      as_root systemctl enable --now usbmuxd >/dev/null 2>&1 || true
+    fi
+    if ! pgrep -x usbmuxd >/dev/null 2>&1 && have service; then
+      as_root service usbmuxd start >/dev/null 2>&1 || true
+    fi
+  fi
+  if pgrep -x usbmuxd >/dev/null 2>&1; then
+    ok "usbmuxd iniciado."
+  else
+    warn "No se pudo iniciar usbmuxd automáticamente (puede arrancar por udev al conectar el iPhone)."
+  fi
+}
+
+check_device_or_die() {
+  if ! have idevice_id; then
+    info "idevice_id no está disponible; continúo sin comprobar el dispositivo por USB."
+    return 0
+  fi
+  local ids
+  ids="$(idevice_id -l 2>/dev/null || true)"
+  if [[ -z "$ids" ]]; then
+    die "No detecto ningún iPhone por USB. Conectalo con un cable, desbloquealo y tocá 'Confiar' si aparece. Verificá también que usbmuxd esté activo."
+  fi
+  ok "iPhone detectado por USB."
+}
+
+port_in_use() {
+  local port=$1
+  if have ss; then
+    ss -ltnH "sport = :$port" 2>/dev/null | grep -q .
+  else
+    (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null
+  fi
+}
+
+existing_sshuttle() {
+  # Los procesos reales son '/usr/bin/python3 /usr/bin/sshuttle ...' o
+  # 'sudo sshuttle ...'; exigir la barra evita falsos positivos con textos
+  # que mencionan "sshuttle" en la línea de comandos. Conviene complementar
+  # con pgrep -af 'sshuttle' si se lanzó con un wrapper sin ruta.
+  pgrep -af '/sshuttle( |$)' 2>/dev/null | grep -v -E '(^|[ /])(pgrep|grep)( |$)' || true
+}
+
+existing_iproxy() {
+  pgrep -af '(^|[ /])iproxy( |$)' 2>/dev/null | grep -v -E '(^|[ /])(pgrep|grep)( |$)' || true
+}
+
+# ---- Clave SSH ----
+ensure_ssh_key() {
+  local key_dir known_dir
+  key_dir="$(dirname -- "$SSH_KEY")"
+  known_dir="$REAL_HOME/.ssh"
+
+  if [[ ! -d "$key_dir" ]]; then
+    run_as_user mkdir -p -- "$key_dir"
+    run_as_user chmod 700 -- "$key_dir"
+  fi
+  if [[ ! -d "$known_dir" ]]; then
+    run_as_user mkdir -p -- "$known_dir"
+    run_as_user chmod 700 -- "$known_dir"
+  fi
+
+  if [[ -f "$SSH_KEY" ]]; then
+    ok "Clave SSH: $SSH_KEY"
+    return 0
+  fi
+
+  info "Generando clave SSH ed25519 en $SSH_KEY ..."
+  if ! run_as_user ssh-keygen -q -t ed25519 -N "" -f "$SSH_KEY" -C "iostether" >/dev/null; then
+    die "No se pudo generar la clave SSH en $SSH_KEY."
+  fi
+  ok "Clave generada: $SSH_KEY.pub"
+}
+
+test_ssh_auth() {
+  [[ -f "$SSH_KEY" ]] || return 1
+  run_as_user ssh -i "$SSH_KEY" -p "$TUNNEL_PORT" \
+    -o BatchMode=yes -o ConnectTimeout=6 \
+    -o StrictHostKeyChecking=accept-new \
+    -o UserKnownHostsFile="$REAL_HOME/.ssh/known_hosts" \
+    "$SSH_USER@localhost" true >/dev/null 2>&1
+}
+
+authorize_key() {
+  if test_ssh_auth; then
+    ok "La clave SSH ya está autorizada en el iPhone."
+    return 0
+  fi
+
+  if [[ ! -t 0 ]]; then
+    die "La clave SSH no está autorizada en el iPhone ($SSH_USER@localhost:$TUNNEL_PORT). Ejecutá '$SCRIPT_PATH install-key' desde una terminal interactiva."
+  fi
+
+  say ""
+  say "La clave SSH todavía no está autorizada en el iPhone."
+  say "Si te pide contraseña, es la del usuario '$SSH_USER' del iPhone (no se guarda)."
+  if have ssh-copy-id; then
+    if ! run_as_user ssh-copy-id -i "$SSH_KEY.pub" -p "$TUNNEL_PORT" \
+      -o StrictHostKeyChecking=accept-new \
+      -o UserKnownHostsFile="$REAL_HOME/.ssh/known_hosts" \
+      "$SSH_USER@localhost"; then
+      die "ssh-copy-id falló. Verificá la contraseña de '$SSH_USER' en el iPhone, que el jailbreak tenga SSH activo y que el usuario sea correcto (IOSTETHER_SSH_USER)."
+    fi
+  else
+    info "ssh-copy-id no está disponible; copiando la clave pública manualmente..."
+    if ! run_as_user ssh -p "$TUNNEL_PORT" \
+      -o StrictHostKeyChecking=accept-new \
+      -o UserKnownHostsFile="$REAL_HOME/.ssh/known_hosts" \
+      "$SSH_USER@localhost" \
+      'umask 077; mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys' < "$SSH_KEY.pub"; then
+      die "No se pudo copiar la clave pública al iPhone. Agregala manualmente en ~/.ssh/authorized_keys del usuario '$SSH_USER'."
+    fi
+  fi
+
+  if ! test_ssh_auth; then
+    die "La clave se copió pero la autenticación SSH sigue fallando. Verificá que el iPhone tenga OpenSSH/dropbear activo y que la clave no requiera passphrase."
+  fi
+  ok "Clave SSH autorizada en el iPhone."
+}
+
+# ---- iproxy ----
+launch_iproxy() {
+  local lport=$1 rport=$2 i msg
+  if port_in_use "$lport"; then
+    ok "El puerto local $lport ya está escuchando (iproxy o túnel existente); no se lanza otro."
+    IPROXY_PID=""
+    return 0
+  fi
+
+  IPROXY_LOG="${TMPDIR:-/tmp}/iostether-iproxy-$$.log"
+  info "Iniciando iproxy $lport $rport ..."
+  iproxy "$lport" "$rport" >"$IPROXY_LOG" 2>&1 &
+  IPROXY_PID=$!
+
+  for ((i = 0; i < 30; i++)); do
+    if ! kill -0 "$IPROXY_PID" 2>/dev/null; then
+      msg=""
+      if [[ -s "$IPROXY_LOG" ]]; then
+        msg="$(tr '\n' ' ' < "$IPROXY_LOG")"
+      fi
+      IPROXY_PID=""
+      rm -f "$IPROXY_LOG"
+      IPROXY_LOG=""
+      if [[ -n "$msg" ]]; then
+        die "iproxy terminó antes de abrir el puerto $lport: $msg"
+      fi
+      die "iproxy terminó antes de abrir el puerto $lport. ¿Está el iPhone conectado, desbloqueado y usbmuxd activo?"
+    fi
+    if port_in_use "$lport"; then
+      ok "iproxy escuchando en 127.0.0.1:$lport → iPhone:$rport."
+      return 0
+    fi
+    sleep 0.2
+  done
+
+  die "iproxy no abrió el puerto $lport a tiempo. Probá reconectar el cable o reiniciar usbmuxd."
+}
+
+# ---- Interfaz dummy y ruta (modo transparente) ----
+setup_dummy() {
+  if ! ip link show dev "$DUMMY_IF" >/dev/null 2>&1; then
+    if ! ip link add "$DUMMY_IF" type dummy 2>/dev/null; then
+      if ! modprobe dummy >/dev/null 2>&1 || ! ip link add "$DUMMY_IF" type dummy; then
+        die "No se pudo crear la interfaz dummy $DUMMY_IF (¿está disponible el módulo 'dummy' del kernel?)."
+      fi
+    fi
+    LINK_CREATED=1
+    ok "Interfaz dummy creada: $DUMMY_IF"
+  else
+    info "Reutilizando interfaz existente $DUMMY_IF (no se eliminará al salir)."
+  fi
+
+  ip link set dev "$DUMMY_IF" up
+  if ! ip -4 addr show dev "$DUMMY_IF" | grep -qF "inet $DUMMY_IP/"; then
+    ip addr add "$DUMMY_IP/32" dev "$DUMMY_IF"
+    ADDR_CREATED=1
+    ok "IP $DUMMY_IP/32 agregada a $DUMMY_IF."
+  fi
+  if ! ip route show default | grep -qE "dev ${DUMMY_IF}([[:space:]]|$)"; then
+    ip route add default dev "$DUMMY_IF" metric "$ROUTE_METRIC"
+    ROUTE_CREATED=1
+    ok "Ruta por defecto dummy agregada: dev $DUMMY_IF metric $ROUTE_METRIC."
+  else
+    info "La ruta por defecto por $DUMMY_IF ya existía."
+  fi
+}
+
+# ---- Limpieza ----
+pid_alive() {
+  local pid=$1 state
+  state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
+  [[ -n "$state" && "$state" != Z* ]]
+}
+
+cleanup() {
+  trap - EXIT INT TERM
+
+  if pid_alive "${SSHUTTLE_PID:-0}"; then
+    kill -INT "$SSHUTTLE_PID" 2>/dev/null || true
+    local i
+    for ((i = 0; i < 10; i++)); do
+      pid_alive "$SSHUTTLE_PID" || break
+      sleep 0.2
+    done
+    if pid_alive "$SSHUTTLE_PID"; then
+      kill -TERM "$SSHUTTLE_PID" 2>/dev/null || true
+    fi
+    wait "$SSHUTTLE_PID" 2>/dev/null || true
+  fi
+  SSHUTTLE_PID=""
+
+  if pid_alive "${WAIT_PID:-0}"; then
+    kill "$WAIT_PID" 2>/dev/null || true
+    wait "$WAIT_PID" 2>/dev/null || true
+  fi
+  WAIT_PID=""
+
+  if [[ -n "${IPROXY_PID:-}" ]] && pid_alive "$IPROXY_PID"; then
+    kill "$IPROXY_PID" 2>/dev/null || true
+    wait "$IPROXY_PID" 2>/dev/null || true
+    info "iproxy detenido."
+  fi
+  IPROXY_PID=""
+  if [[ -n "${IPROXY_LOG:-}" && -f "$IPROXY_LOG" ]]; then
+    rm -f "$IPROXY_LOG"
+  fi
+  IPROXY_LOG=""
+
+  if [[ $LINK_CREATED -eq 1 ]]; then
+    ip link del "$DUMMY_IF" 2>/dev/null || true
+    info "Interfaz dummy $DUMMY_IF eliminada."
+  else
+    if [[ $ROUTE_CREATED -eq 1 ]]; then
+      ip route del default dev "$DUMMY_IF" metric "$ROUTE_METRIC" 2>/dev/null || true
+      info "Ruta dummy eliminada."
+    fi
+    if [[ $ADDR_CREATED -eq 1 ]]; then
+      ip addr del "$DUMMY_IP/32" dev "$DUMMY_IF" 2>/dev/null || true
+    fi
+  fi
+}
+
+on_signal() {
+  cleanup
+  exit 130
+}
+
+set_traps() {
+  trap cleanup EXIT
+  trap on_signal INT TERM
+}
+
+wait_forever() {
+  while :; do
+    sleep 3600 &
+    WAIT_PID=$!
+    wait "$WAIT_PID" || true
+    WAIT_PID=""
+  done
+}
+
+# ---- Modos ----
+run_tether() {
+  local existing
+  existing="$(existing_sshuttle)"
+  if [[ -n "$existing" ]]; then
+    warn "Ya hay un sshuttle en ejecución:"
+    printf '%s\n' "$existing" | sed 's/^/    /' >&2
+    die "Detené el túnel existente (Ctrl+C en su terminal) antes de iniciar otro. No se modificó nada."
+  fi
+
+  if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+    have sudo || die "El modo transparente necesita root y 'sudo' no está instalado."
+    if [[ ! -t 0 ]]; then
+      die "El modo transparente necesita sudo. Ejecutá desde una terminal: sudo $SCRIPT_PATH tether"
+    fi
+    info "El modo transparente necesita sudo (interfaz/ruta + sshuttle); pidiendo permisos..."
+    local envs=() var val extra=()
+    for var in IOSTETHER_SSH_USER IOSTETHER_SSH_KEY IOSTETHER_TUNNEL_PORT \
+               IOSTETHER_IPHONE_SSH_PORT IOSTETHER_IPHONE_PYTHON IOSTETHER_DNS \
+               IOSTETHER_DUMMY_IF IOSTETHER_DUMMY_IP IOSTETHER_ROUTE_METRIC; do
+      if val="$(printenv "$var" 2>/dev/null)"; then
+        envs+=("$var=$val")
+      fi
+    done
+    envs+=("IOSTETHER_SSH_KEY=$SSH_KEY")
+    if [[ $NO_INSTALL -eq 1 ]]; then extra+=(--no-install); fi
+    exec sudo env "${envs[@]}" "$SCRIPT_PATH" "${extra[@]}" tether "${ARGS[@]}"
+  fi
+
+  ensure_dependencies tether
+  ensure_usbmuxd
+  check_device_or_die
+  launch_iproxy "$TUNNEL_PORT" "$IPHONE_SSH_PORT"
+  ensure_ssh_key
+  authorize_key
+  setup_dummy
+
+  say ""
+  ok "Túnel transparente listo. Dejá esta terminal abierta; Ctrl+C para desconectar."
+  info "Con la Wi‑Fi de la PC apagada, probá en otra terminal: curl https://api.ipify.org"
+  say ""
+
+  local ssh_e="ssh -i '$SSH_KEY' -o UserKnownHostsFile='$REAL_HOME/.ssh/known_hosts' -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
+  sshuttle \
+    --python "$IPHONE_PYTHON" \
+    -e "$ssh_e" \
+    -r "$SSH_USER@localhost:$TUNNEL_PORT" \
+    --dns --to-ns "$DNS_SERVER" --disable-ipv6 \
+    0/0 &
+  SSHUTTLE_PID=$!
+
+  local rc=0
+  set +e
+  wait "$SSHUTTLE_PID"
+  rc=$?
+  set -e
+  SSHUTTLE_PID=""
+  exit "$rc"
+}
+
+run_socks() {
+  if (( ${#ARGS[@]} > 2 )); then
+    die "Uso: iostether socks [puerto_local [puerto_iphone]]"
+  fi
+  local lport="${ARGS[0]:-$SOCKS_PORT}"
+  local rport="${ARGS[1]:-$lport}"
+  [[ "$lport" =~ ^[0-9]+$ && "$rport" =~ ^[0-9]+$ ]] || die "Los puertos deben ser números."
+  (( lport >= 1 && lport <= 65535 && rport >= 1 && rport <= 65535 )) || die "Puerto fuera de rango."
+
+  ensure_dependencies socks
+  ensure_usbmuxd
+  check_device_or_die
+  launch_iproxy "$lport" "$rport"
+
+  local attempt out="" tested=0
+  for attempt in 1 2 3; do
+    if out="$(curl --socks5-hostname "127.0.0.1:$lport" -fsS -m 12 https://api.ipify.org 2>&1)"; then
+      tested=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ $tested -ne 1 ]]; then
+    if port_in_use "$lport"; then
+      die "El puerto local $lport está ocupado pero no responde como proxy SOCKS5 ($out). Verificá que la app IOSTether esté abierta con el proxy iniciado en el puerto $rport."
+    fi
+    die "No hay un proxy SOCKS5 respondiendo en 127.0.0.1:$lport ($out)."
+  fi
+  ok "SOCKS5 funcionando en 127.0.0.1:$lport (IP de salida: $out)."
+
+  say ""
+  ok "Proxy SOCKS5 por USB listo."
+  info "Configurá el navegador o las apps con proxy SOCKS5 127.0.0.1:$lport."
+  info "Prueba: curl --socks5-hostname 127.0.0.1:$lport https://api.ipify.org"
+  info "Dejá esta terminal abierta; Ctrl+C para salir."
+  if [[ -n "$IPROXY_PID" ]]; then
+    info "Al salir se detendrá el iproxy iniciado por este script."
+  else
+    info "El iproxy ya estaba corriendo; no se detendrá al salir."
+  fi
+  wait_forever
+}
+
+run_install() {
+  ensure_dependencies install
+  if [[ $DRY_RUN -eq 1 ]]; then
+    if [[ -f "$SSH_KEY" ]]; then
+      say "[dry-run] La clave SSH ya existe: $SSH_KEY"
+    else
+      say "[dry-run] Generaría una clave SSH ed25519 en $SSH_KEY"
+    fi
+    return 0
+  fi
+  ensure_usbmuxd
+  ensure_ssh_key
+  say ""
+  ok "Instalación base lista."
+  info "Siguientes pasos:"
+  say "    1) Conectá el iPhone por USB y ejecutá:  $SCRIPT_PATH install-key"
+  say "    2) Levantá el túnel transparente:         $SCRIPT_PATH"
+  say "       o solo el proxy SOCKS5:                $SCRIPT_PATH socks"
+}
+
+run_install_key() {
+  ensure_dependencies ssh
+  ensure_usbmuxd
+  check_device_or_die
+  launch_iproxy "$TUNNEL_PORT" "$IPHONE_SSH_PORT"
+  ensure_ssh_key
+  authorize_key
+  say ""
+  ok "Clave SSH lista. Ahora podés ejecutar: $SCRIPT_PATH"
+}
+
+run_status() {
+  local pm c ids out
+  say "== Sistema =="
+  pm="$(detect_pm)"
+  info "Gestor de paquetes: ${pm:-no detectado}"
+  for c in iproxy idevice_id ssh ssh-keygen ssh-copy-id sshuttle ip ss pgrep curl; do
+    if have "$c"; then
+      ok "$c: $(command -v "$c")"
+    else
+      warn "$c: no instalado"
+    fi
+  done
+  if pgrep -x usbmuxd >/dev/null 2>&1; then
+    ok "usbmuxd: activo (PID $(pgrep -x usbmuxd | head -1))"
+  else
+    warn "usbmuxd: inactivo"
+  fi
+
+  say ""
+  say "== iPhone por USB =="
+  if have idevice_id; then
+    ids="$(idevice_id -l 2>/dev/null || true)"
+    if [[ -n "$ids" ]]; then
+      ok "Dispositivo detectado por USB."
+    else
+      warn "No se detecta ningún iPhone (conectalo, desbloquealo y tocá Confiar)."
+    fi
+  else
+    info "idevice_id no disponible; no se puede comprobar el dispositivo."
+  fi
+  out="$(existing_iproxy)"
+  if [[ -n "$out" ]]; then
+    ok "iproxy en ejecución:"
+    printf '%s\n' "$out" | sed 's/^/      /'
+  else
+    info "iproxy: no está corriendo."
+  fi
+
+  say ""
+  say "== Túneles =="
+  out="$(existing_sshuttle)"
+  if [[ -n "$out" ]]; then
+    ok "sshuttle en ejecución:"
+    printf '%s\n' "$out" | sed 's/^/      /'
+  else
+    info "sshuttle: no está corriendo."
+  fi
+  if ip link show dev "$DUMMY_IF" >/dev/null 2>&1; then
+    ok "Interfaz $DUMMY_IF presente."
+  else
+    info "Interfaz $DUMMY_IF: ausente."
+  fi
+  out="$(ip route show default 2>/dev/null || true)"
+  if [[ -n "$out" ]]; then
+    info "Ruta(s) por defecto:"
+    printf '%s\n' "$out" | sed 's/^/      /'
+  fi
+  if port_in_use "$TUNNEL_PORT"; then
+    info "Puerto local $TUNNEL_PORT: escuchando."
+  else
+    info "Puerto local $TUNNEL_PORT: libre."
+  fi
+  if port_in_use "$SOCKS_PORT"; then
+    info "Puerto local SOCKS $SOCKS_PORT: escuchando."
+  else
+    info "Puerto local SOCKS $SOCKS_PORT: libre."
+  fi
+
+  say ""
+  say "== SSH =="
+  if [[ -f "$SSH_KEY" ]]; then
+    ok "Clave SSH: $SSH_KEY"
+    if [[ -n "$(existing_iproxy)" ]] && port_in_use "$TUNNEL_PORT"; then
+      if test_ssh_auth; then
+        ok "Autenticación SSH por $SSH_USER@localhost:$TUNNEL_PORT: correcta."
+      else
+        warn "Autenticación SSH por $SSH_USER@localhost:$TUNNEL_PORT: falla (¿clave sin autorizar o SSH no activo?)."
+      fi
+    fi
+  else
+    warn "Clave SSH ausente: $SSH_KEY"
+  fi
+}
+
+run_test() {
+  local which="${ARGS[0]:-}" out
+  have curl || die "curl no está instalado."
+  if [[ -z "$which" ]]; then
+    if [[ -n "$(existing_sshuttle)" ]]; then
+      which=tether
+    else
+      which=socks
+    fi
+  fi
+  case "$which" in
+    socks)
+      local lport="${ARGS[1]:-$SOCKS_PORT}"
+      if out="$(curl --socks5-hostname "127.0.0.1:$lport" -fsS -m 15 https://api.ipify.org 2>&1)"; then
+        ok "SOCKS5 (127.0.0.1:$lport): OK, IP de salida $out"
+      else
+        die "SOCKS5 (127.0.0.1:$lport) falló: $out"
+      fi
+      ;;
+    tether)
+      if out="$(curl --noproxy '*' -fsS -m 15 https://api.ipify.org 2>&1)"; then
+        ok "Tráfico directo: OK, IP de salida $out"
+        info "Con el túnel transparente activo y la Wi‑Fi apagada, esta IP debe ser la del iPhone."
+      else
+        die "Tráfico directo falló: $out (¿Wi‑Fi apagada sin sshuttle activo?)"
+      fi
+      ;;
+    *)
+      die "Uso: iostether test [socks [puerto] | tether]"
+      ;;
+  esac
+}
+
+show_help() {
+  cat <<EOF
+IOSTether $VERSION — cliente de tethering por USB para Linux (autónomo)
+
+Uso: ./iostether [--no-install] [--dry-run] [comando] [args...]
+
+Sin comando = 'tether' (instala lo que falte y levanta el túnel transparente).
+
+Comandos:
+  tether, up          Túnel transparente para toda la PC (sshuttle por USB).
+                      Instala dependencias, prepara la clave SSH, levanta
+                      iproxy 2222 22, crea la interfaz dummy y ejecuta sshuttle.
+                      Pide sudo automáticamente. Ctrl+C limpia todo.
+  socks [local [rem]] Proxy SOCKS5 por USB (por defecto 1081 1081): iproxy +
+                      prueba con curl. No necesita sudo. Ctrl+C cierra.
+  install             Instala dependencias (apt/dnf/pacman) y genera la clave
+                      SSH si falta. Con --dry-run solo muestra el plan.
+  install-key         Autoriza la clave SSH en el iPhone (pide la contraseña
+                      del usuario mobile del iPhone; no la guarda).
+  status              Diagnóstico de dependencias, iPhone, túneles y rutas.
+  test [socks|tether] Prueba conectividad mediante api.ipify.org.
+  help                Esta ayuda.
+
+Opciones:
+  --no-install        No instalar paquetes automáticamente.
+  --dry-run           Solo con 'install': muestra qué instalaría sin hacerlo.
+  --version           Muestra la versión.
+
+Variables de entorno:
+  IOSTETHER_SSH_USER       Usuario SSH del iPhone (mobile)
+  IOSTETHER_SSH_KEY        Clave privada SSH (~/.ssh/id_ed25519)
+  IOSTETHER_TUNNEL_PORT    Puerto local del túnel SSH (2222)
+  IOSTETHER_IPHONE_SSH_PORT Puerto SSH en el iPhone (22)
+  IOSTETHER_IPHONE_PYTHON  Python remoto (/var/jb/usr/bin/python3)
+  IOSTETHER_DNS           DNS para sshuttle (1.1.1.1)
+  IOSTETHER_DUMMY_IF      Interfaz dummy (iostether0)
+  IOSTETHER_DUMMY_IP      IP de la dummy (10.255.255.1)
+  IOSTETHER_ROUTE_METRIC  Métrica de la ruta dummy (10000)
+  IOSTETHER_SOCKS_PORT    Puerto SOCKS por defecto (1081)
+
+Requisitos en el iPhone:
+  - SOCKS5: app IOSTether abierta con el proxy iniciado (puerto 1081).
+  - Transparente: jailbreak con OpenSSH accesible como 'mobile' y Python
+    en /var/jb/usr/bin/python3 (jailbreak rootless, por ejemplo Dopamine).
+EOF
+}
+
+# ---- Argumentos ----
+POSITIONAL=()
+SHOW_HELP=0
+SHOW_VERSION=0
+while (($#)); do
+  case "$1" in
+    -h|--help) SHOW_HELP=1; shift ;;
+    --version) SHOW_VERSION=1; shift ;;
+    --no-install) NO_INSTALL=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --) shift; while (($#)); do POSITIONAL+=("$1"); shift; done ;;
+    -*) die "Opción desconocida: $1 (ver --help)" ;;
+    *) POSITIONAL+=("$1"); shift ;;
+  esac
+done
+if [[ $SHOW_HELP -eq 1 ]]; then
+  COMMAND=help
+  ARGS=()
+elif [[ $SHOW_VERSION -eq 1 ]]; then
+  COMMAND=version
+  ARGS=()
+else
+  COMMAND="${POSITIONAL[0]:-up}"
+  ARGS=("${POSITIONAL[@]:1}")
+fi
+
+main() {
+  validate_config
+  if [[ $DRY_RUN -eq 1 && "$COMMAND" != "install" ]]; then
+    die "--dry-run solo está disponible para el comando 'install'."
+  fi
+  case "$COMMAND" in
+    help) show_help ;;
+    version) say "iostether $VERSION" ;;
+    install) run_install ;;
+    install-key) run_install_key ;;
+    up|tether) run_tether ;;
+    socks) run_socks ;;
+    status|doctor) run_status ;;
+    test) run_test ;;
+    *) die "Comando desconocido: $COMMAND (ver --help)" ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  set_traps
+  main "$@"
+fi
